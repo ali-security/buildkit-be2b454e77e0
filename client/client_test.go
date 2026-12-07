@@ -5909,6 +5909,7 @@ func testBasicInlineCacheImportExport(t *testing.T, sb integration.Sandbox) {
 }
 
 func testBasicGhaCacheImportExport(t *testing.T, sb integration.Sandbox) {
+	t.Skip("sealed build: this buildkit's gha cache backend only speaks GitHub's legacy cache service API, which GitHub has shut down")
 	workers.CheckFeatureCompat(t, sb,
 		workers.FeatureCacheExport,
 		workers.FeatureCacheImport,

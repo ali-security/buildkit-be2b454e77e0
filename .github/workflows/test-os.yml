@@ -5,26 +5,79 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run (empty runs the full suite)'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.21"
+  # bake-action v5 uploads a .dockerbuild build record as a workflow artifact; it is not part of the build output
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
   DESTDIR: "./bin"
 
 jobs:
+  module-zip:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: true
+          cache-dependency-path: go.sum
+      -
+        name: Create module zip
+        run: |
+          mkdir -p "${RUNNER_TEMP}/modzip" "${RUNNER_TEMP}/modzip-out"
+          cd "${RUNNER_TEMP}/modzip"
+          cat > main.go <<'GOEOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          GOEOF
+          go mod init seal.local/modzip
+          go get golang.org/x/mod@v0.17.0
+          go run . github.com/moby/buildkit v0.14.1 "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}/modzip-out/v0.14.1.zip"
+          unzip -l "${RUNNER_TEMP}/modzip-out/v0.14.1.zip" | tail -1
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/modzip-out/v0.14.1.zip
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +98,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
       -
         name: Build
-        uses: docker/bake-action@v4
+        uses: docker/bake-action@v5
         with:
           provenance: false
           targets: binaries-for-test
@@ -68,6 +121,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: windows-2022
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -99,6 +153,9 @@ jobs:
             testFlags="${testFlags} --run=//worker=${{ matrix.worker }}$"
           fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            echo "TESTRUN=^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))\$" >> $GITHUB_ENV
+          fi
         shell: bash
       -
         name: Checkout
@@ -111,7 +168,8 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "${{ env.GO_VERSION }}"
-          cache: false
+          cache: true
+          cache-dependency-path: go.sum
       -
         name: Download artifacts
         uses: actions/download-artifact@v4
@@ -136,18 +194,8 @@ jobs:
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${{ env.TESTFLAGS }} ${TESTRUN:+"-run=${TESTRUN}"}
         shell: bash
-      -
-        name: Send to Codecov
-        if: always()
-        uses: codecov/codecov-action@v4
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: false
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
       -
         name: Generate annotations
         if: always()
@@ -167,8 +215,79 @@ jobs:
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
 
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      TESTFLAGS: "-v --parallel=6 --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      GOTESTSUM_VERSION: "v1.9.0"
+      # Go 1.21's internal linker emits no LC_UUID; dyld on current macOS runners refuses such binaries
+      GOFLAGS: "-ldflags=-linkmode=external"
+    steps:
+      -
+        name: Prepare
+        run: |
+          echo "TEST_REPORT_NAME=${{ github.job }}-all-1" >> $GITHUB_ENV
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            echo "TESTRUN=^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))\$" >> $GITHUB_ENV
+          fi
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: true
+          cache-dependency-path: go.sum
+      -
+        name: Install gotestsum
+        run: |
+          go install gotest.tools/gotestsum@${{ env.GOTESTSUM_VERSION }}
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: 1
+        run: |
+          mkdir -p ./bin/testreports
+          # buildkit's daemon-side packages are linux/windows/freebsd only; test every package (and its tests) that builds for darwin
+          go list -mod=vendor -e ./... | sort -u > "${RUNNER_TEMP}/all.txt"
+          go list -mod=vendor -e -test -f '{{if or .Error .DepsErrors}}{{if .ForTest}}{{.ForTest}}{{else}}{{.ImportPath}}{{end}}{{end}}' ./... | sort -u > "${RUNNER_TEMP}/unloadable.txt"
+          comm -23 "${RUNNER_TEMP}/all.txt" "${RUNNER_TEMP}/unloadable.txt" > "${RUNNER_TEMP}/loadable.txt"
+          if ! go test -mod=vendor -count=1 -run '^$' $(cat "${RUNNER_TEMP}/loadable.txt") > "${RUNNER_TEMP}/probe.log" 2>&1; then
+            echo "compile probe: some packages do not build on darwin:"
+            awk '!/^ok[[:space:]]/ && !/no test files/' "${RUNNER_TEMP}/probe.log" | head -n 60
+          fi
+          awk '/^FAIL[[:space:]].*\[(build|setup) failed\]/ || /^# / {print $2}' "${RUNNER_TEMP}/probe.log" | sort -u > "${RUNNER_TEMP}/uncompilable.txt"
+          comm -23 "${RUNNER_TEMP}/loadable.txt" "${RUNNER_TEMP}/uncompilable.txt" > "${RUNNER_TEMP}/darwin.txt"
+          echo "packages not buildable on darwin (not tested on this leg):"
+          cat "${RUNNER_TEMP}/unloadable.txt" "${RUNNER_TEMP}/uncompilable.txt" | sort -u | sed 's/^/  /'
+          pkgs=$(tr '\n' ' ' < "${RUNNER_TEMP}/darwin.txt")
+          gotestsum \
+            --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
+            --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
+            --packages="${pkgs}" \
+            -- \
+              "-mod=vendor" \
+              "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
+              "-covermode" "atomic" ${{ env.TESTFLAGS }} ${TESTRUN:+"-run=${TESTRUN}"}
+        shell: bash
+      -
+        name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ env.TEST_REPORT_NAME }}
+          path: ./bin/testreports
+          retention-days: 1
+
   test-freebsd-amd64:
-    runs-on: macos-13
+    runs-on: macos-15-intel
+    timeout-minutes: 50
     needs:
       - build
     env:

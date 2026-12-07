@@ -23,8 +23,15 @@ ARG XX_VERSION=1.4.0
 ARG BUILDKIT_DEBUG
 
 # minio for s3 integration tests
-FROM minio/minio:${MINIO_VERSION} AS minio
-FROM minio/mc:${MINIO_MC_VERSION} AS minio-mc
+# built from the release tags: the minio/minio and minio/mc images for these releases are no longer published
+FROM golang:1.18-alpine AS minio
+ARG MINIO_VERSION
+RUN apk add --no-cache git && git clone --depth 1 -b ${MINIO_VERSION} https://github.com/minio/minio.git /src \
+  && cd /src && CGO_ENABLED=0 go build -trimpath -o /opt/bin/minio .
+FROM golang:1.18-alpine AS minio-mc
+ARG MINIO_MC_VERSION
+RUN apk add --no-cache git && git clone --depth 1 -b ${MINIO_MC_VERSION} https://github.com/minio/mc.git /src \
+  && cd /src && CGO_ENABLED=0 go build -trimpath -o /usr/bin/mc .
 
 # xx is a helper for cross-compilation
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
@@ -329,7 +336,8 @@ ARG TARGETPLATFORM
 RUN --mount=target=/root/.cache,type=cache <<EOT
   set -ex
   xx-go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
-  xx-go install "github.com/wadey/gocovmerge@latest"
+  # gocovmerge has no go.mod, so @latest resolves golang.org/x/tools to a release needing a newer Go; pin it
+  (cd "$(mktemp -d)" && go mod init gocovmerge-pin && go get github.com/wadey/gocovmerge@v0.0.0-20160331181800-b5bfa59ec0ad golang.org/x/tools@v0.22.0 && xx-go install github.com/wadey/gocovmerge)
   mkdir /out
   if ! xx-info is-cross; then
     /go/bin/gotestsum --version
